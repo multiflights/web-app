@@ -15,6 +15,7 @@ import {
   sanitizeSearchDates,
   type SearchInputState,
 } from './lib/urlSearchState';
+import { getDatesInRange } from './lib/dateRange';
 import { loadDraftInputs, saveDraftInputs } from './lib/draftStorage';
 import { CurrencyProvider } from './hooks/useCurrency';
 import './styles/globals.css';
@@ -54,24 +55,6 @@ export default function App() {
     message: 'Enter a route to search.',
   });
   const [loading, setLoading] = useState(false);
-
-  /**
-   * Helper to generate an array of YYYY-MM-DD strings between two dates
-   */
-  const getDatesInRange = (startDateStr: string, endDateStr: string): string[] => {
-    const datesArr: string[] = [];
-    let curr = new Date(startDateStr);
-    // An empty end date means a single-day search: fall back to the start date.
-    const end = new Date(endDateStr || startDateStr);
-
-    if (isNaN(curr.getTime()) || isNaN(end.getTime()) || curr > end) return [];
-
-    while (curr <= end) {
-      datesArr.push(curr.toISOString().split('T')[0]);
-      curr.setDate(curr.getDate() + 1);
-    }
-    return datesArr;
-  };
 
   /**
    * Execution logic for the flight search. Operates on an explicit set of inputs
