@@ -225,22 +225,26 @@ def raise_serpapi_request_error(
     sanitized = redact_sensitive_params(request_params)
     response = getattr(error, "response", None)
     response_body = None
+    status_code = None
     if response is not None:
+        status_code = response.status_code
         try:
             response_body = response.text
         except Exception:
             response_body = None
 
+    # Leave out the httpx message: it contains the full request URL and so the API key.
     details = (
         "SerpApi request failed; "
         f"params={sanitized}; "
         f"error_type={type(error).__name__}; "
-        f"error={error!r}"
+        f"status_code={status_code}"
     )
     if response_body:
         details += f"; response_body={response_body}"
 
-    raise RuntimeError(details) from error
+    # "from None" keeps the httpx error, and so the API key, out of tracebacks.
+    raise RuntimeError(details) from None
 
 
 async def fetch_booking_request(

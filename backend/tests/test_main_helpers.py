@@ -1,5 +1,6 @@
 import asyncio
 import os
+import traceback
 from datetime import date, datetime, timezone
 
 import httpx
@@ -137,6 +138,29 @@ async def test_serpapi_exhausted_timeout_reports_exception_type(monkeypatch):
 
     with pytest.raises(RuntimeError, match=r"error_type=ReadTimeout"):
         await fetch_serpapi_json({"departure_id": "LAX"})
+
+
+@pytest.mark.anyio
+async def test_serpapi_http_error_does_not_expose_api_key(monkeypatch):
+    api_key = "super-secret-serpapi-key"
+    monkeypatch.setenv("SERPAPI_KEY", api_key)
+
+    async def quota_exceeded(_client, url, params):
+        request = httpx.Request("GET", url, params=params)
+        assert api_key in str(request.url)
+        return httpx.Response(429, json={"error": "Out of searches."}, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", quota_exceeded)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await fetch_serpapi_json({"departure_id": "LAX"})
+
+    message = str(exc_info.value)
+    printed_traceback = "".join(traceback.format_exception(exc_info.value))
+    assert "status_code=429" in message
+    assert "Out of searches." in message
+    assert api_key not in message
+    assert api_key not in printed_traceback
 
 
 @pytest.mark.anyio
