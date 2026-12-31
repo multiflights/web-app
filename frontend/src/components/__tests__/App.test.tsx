@@ -61,6 +61,8 @@ const airports = [
 
 describe('App URL-synced search state', () => {
   beforeEach(() => {
+    // Only Date is faked, so waitFor and friends keep using real timers.
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-05-15T12:00:00') });
     searchResponse = () => Response.json(flightResults);
     setUrl('/');
     window.localStorage.clear();
@@ -80,6 +82,7 @@ describe('App URL-synced search state', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     setUrl('/');
     window.localStorage.clear();
@@ -121,6 +124,25 @@ describe('App URL-synced search state', () => {
     });
 
     await screen.findByText('1 route option found');
+  });
+
+  it('does not search when every departure date in the URL is in the past', async () => {
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-05-10&end=2026-05-14');
+
+    render(<App />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('departure dates are in the past');
+    expect(searchCalls()).toHaveLength(0);
+  });
+
+  it('searches only today and later when the URL range starts in the past', async () => {
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-05-13&end=2026-05-16');
+
+    render(<App />);
+
+    await screen.findByText('1 route option found');
+    const body = JSON.parse(String(searchCalls()[0][1]?.body));
+    expect(body.departure_dates).toEqual(['2026-05-15', '2026-05-16']);
   });
 
   it('explains when the flight data limit blocked the whole search', async () => {

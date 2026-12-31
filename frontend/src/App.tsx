@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { format } from 'date-fns';
 import { useAirports } from './hooks/useAirports';
 import { PageShell } from './components/PageShell';
 import { SearchPanel } from './components/SearchPanel';
@@ -66,7 +67,11 @@ export default function App() {
    * on-load auto-refetch (the validated URL params).
    */
   const runSearch = async ({ origins, destinations, dates, returnDates }: SearchInputState) => {
-    const departureDates = getDatesInRange(dates.start, dates.end);
+    const requestedDepartureDates = getDatesInRange(dates.start, dates.end);
+    // The date picker blocks past dates, but URLs and saved drafts can still hold
+    // them. Skip them here, because each one would cost SerpApi calls.
+    const today = format(new Date(), 'yyyy-MM-dd');
+    const departureDates = requestedDepartureDates.filter(date => date >= today);
     const selectedReturnDates = returnDates.start
       ? getDatesInRange(returnDates.start, returnDates.end)
       : [];
@@ -101,7 +106,9 @@ export default function App() {
     if (departureDates.length === 0) {
       setStatus({
         variant: 'error',
-        message: 'Please select both a start and end date.',
+        message: requestedDepartureDates.length > 0
+          ? 'These departure dates are in the past. Please choose new dates.'
+          : 'Please select both a start and end date.',
       });
       return;
     }
