@@ -5,7 +5,7 @@ import time
 import warnings
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List
 from urllib.parse import parse_qsl, urlparse
@@ -32,6 +32,8 @@ SERPAPI_FLIGHT_LIMIT = 5
 # Covers waiting for a slot as well as the SerpApi call, because a user is watching.
 BOOKING_LOOKUP_TIMEOUT_SECONDS = 15
 QUOTA_LIMITED_ROUTES_HEADER = "X-Quota-Limited-Routes"
+# The last time zone to reach a new day.
+LATEST_TIME_ZONE = timezone(timedelta(hours=-12))
 
 # Booking clicks have their own slots so that a large search cannot delay them.
 serpapi_search_slots = asyncio.Semaphore(SERPAPI_MAX_CONCURRENT_SEARCHES)
@@ -439,6 +441,15 @@ def iso_duration_to_minutes(d: str) -> int:
     return hours * 60 + mins
 
 
+def earliest_searchable_date() -> date:
+    """Return the oldest date that is still today somewhere.
+
+    The user's time zone is unknown, so using the server's own date could reject
+    a search for the user's today.
+    """
+    return datetime.now(LATEST_TIME_ZONE).date()
+
+
 def parse_query(q: FlightSearchQuery):
     for origin in q.origins:
         for destination in q.destinations:
@@ -640,6 +651,12 @@ async def search_flights(query: FlightSearchQuery, response: Response):
             status_code=500,
             detail="SERPAPI_KEY is not configured on the server.",
         )
+    earliest_date = earliest_searchable_date()
+    departure_dates = [day for day in query.departure_dates if day >= earliest_date]
+    if not departure_dates:
+        raise HTTPException(status_code=400, detail="All departure dates are in the past.")
+    query = query.model_copy(update={"departure_dates": departure_dates})
+
     try:
         tasks = []
         results = []

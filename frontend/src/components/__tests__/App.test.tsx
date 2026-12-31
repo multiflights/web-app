@@ -133,6 +133,7 @@ describe('App URL-synced search state', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('departure dates are in the past');
     expect(searchCalls()).toHaveLength(0);
+    expect(window.location.search).toContain('start=2026-05-10&end=2026-05-14');
   });
 
   it('searches only today and later when the URL range starts in the past', async () => {
@@ -143,6 +144,22 @@ describe('App URL-synced search state', () => {
     await screen.findByText('1 route option found');
     const body = JSON.parse(String(searchCalls()[0][1]?.body));
     expect(body.departure_dates).toEqual(['2026-05-15', '2026-05-16']);
+    expect(window.location.search).toContain('start=2026-05-15&end=2026-05-16');
+    expect(screen.getByText(/May 15/)).toBeInTheDocument();
+  });
+
+  it('keeps a round trip valid when correcting a range that starts in the past', async () => {
+    setUrl(
+      '/?origins=JFK&destinations=LAX&start=2026-05-13&end=2026-05-16'
+      + '&returnStart=2026-05-14&returnEnd=2026-05-17'
+    );
+
+    render(<App />);
+
+    await screen.findByText('1 route option found');
+    expect(window.location.search).toContain(
+      'start=2026-05-15&end=2026-05-16&returnStart=2026-05-15&returnEnd=2026-05-17'
+    );
   });
 
   it('explains when the flight data limit blocked the whole search', async () => {

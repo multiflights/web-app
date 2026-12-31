@@ -120,13 +120,31 @@ export default function App() {
       return;
     }
 
+    // Move a range that began in the past up to the first date actually searched,
+    // so the fields and URL match the results. The return range must not start
+    // earlier, or a reload would drop it as invalid.
+    const [firstDepartureDate] = departureDates;
+    const searchedDates = { ...dates, start: firstDepartureDate };
+    const searchedReturnDates = returnDates.start && returnDates.start < firstDepartureDate
+      ? { ...returnDates, start: firstDepartureDate }
+      : returnDates;
+    if (dates.start !== firstDepartureDate) {
+      setDates(searchedDates);
+      setReturnDates(searchedReturnDates);
+    }
+
     // The search is valid, so commit it to the URL now. This is the only place
     // the URL is written, so a refresh replays exactly this search and discards
     // any input edits made afterwards.
     window.history.replaceState(
       null,
       '',
-      buildSearchParams({ origins, destinations, dates, returnDates }) || window.location.pathname
+      buildSearchParams({
+        origins,
+        destinations,
+        dates: searchedDates,
+        returnDates: searchedReturnDates,
+      }) || window.location.pathname
     );
 
     setLoading(true);

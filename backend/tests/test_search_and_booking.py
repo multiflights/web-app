@@ -1,5 +1,6 @@
 import asyncio
 import os
+from datetime import date, datetime, timezone
 
 import httpx
 import pytest
@@ -32,6 +33,7 @@ def itinerary(**overrides):
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(backend_main, "flight_cache", FlightCache())
+    monkeypatch.setattr(backend_main, "earliest_searchable_date", lambda: date(2026, 6, 12))
     return TestClient(backend_main.app)
 
 
@@ -62,6 +64,43 @@ def test_search_returns_booking_token_without_looking_up_links(client, stub_serp
     assert response.json()[0]["flights"][0]["booking_token"] == "tok"
     assert backend_main.QUOTA_LIMITED_ROUTES_HEADER not in response.headers
     assert len(calls) == 1
+
+
+def test_search_skips_past_departure_dates(client, stub_serpapi):
+    calls = stub_serpapi(lambda _: (200, {"best_flights": [itinerary()]}))
+
+    response = client.post(
+        "/search",
+        json={**SEARCH_BODY, "departure_dates": ["2026-06-11", "2026-06-12"]},
+    )
+
+    assert response.status_code == 200
+    assert [params["outbound_date"] for params in calls] == ["2026-06-12"]
+
+
+def test_search_rejects_only_past_departure_dates(client, stub_serpapi):
+    calls = stub_serpapi(lambda _: (200, {}))
+
+    response = client.post("/search", json={**SEARCH_BODY, "departure_dates": ["2026-06-11"]})
+
+    assert response.status_code == 400
+    assert "in the past" in response.json()["detail"]
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("utc_hour", "expected"),
+    [(11, date(2026, 6, 11)), (12, date(2026, 6, 12))],
+)
+def test_earliest_searchable_date_waits_for_the_last_time_zone(monkeypatch, utc_hour, expected):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 6, 12, utc_hour, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(backend_main, "datetime", FixedDatetime)
+
+    assert backend_main.earliest_searchable_date() == expected
 
 
 def test_search_reports_quota_error_when_nothing_was_found(client, stub_serpapi):

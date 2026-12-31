@@ -28,6 +28,7 @@ The backend automatically loads `backend/environment.env` for local development.
 ## Notes
 
 - Searches are one-way when `return_dates` is omitted and round-trip when it is provided.
+- `/search` skips past departure dates and returns HTTP 400 if all of them are in the past. A date counts as past only once it is over in every time zone.
 - Search results carry a `booking_token` instead of a booking link, because each link costs a separate SerpApi call. `POST /booking/redirect` looks the link up when the user presses `Select`, then forwards the browser to it.
 - SerpApi calls are limited to 10 at a time for searches and 2 for booking lookups. The limits are per backend instance.
 - When SerpApi answers 429 (quota used up), `/search` returns 429 if there are no results at all. Otherwise it returns the results it has and sets `X-Quota-Limited-Routes` to the number of routes that are missing or incomplete.
