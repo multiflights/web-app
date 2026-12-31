@@ -24,8 +24,7 @@ class Flight(BaseModel):
     segments: List[FlightSegment]
     return_segments: List[FlightSegment] | None = None
     duration_minutes: int
-    booking_url: str | None = None
-    booking_request: BookingRequest | None = None
+    booking_token: str | None = None
 
 
 class FlightSearchResult(BaseModel):

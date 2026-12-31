@@ -11,7 +11,6 @@ os.environ.setdefault("SERPAPI_KEY", "test-serpapi-key")
 import main as backend_main
 from data.FlightRoute import FlightRoute
 from data.FlightSearchQuery import FlightSearchQuery
-from data.FlightSearchResult import BookingRequest
 from main import (
     convert_string_to_date,
     convert_string_to_datetime,
@@ -167,8 +166,8 @@ async def test_serpapi_http_error_does_not_expose_api_key(monkeypatch):
 async def test_booking_lookup_sends_only_token_context(monkeypatch):
     captured = {}
 
-    async def fake_fetch(params, *, force_fresh=True):
-        captured.update({"params": params, "force_fresh": force_fresh})
+    async def fake_fetch(params, *, force_fresh=True, slots=None):
+        captured.update({"params": params, "force_fresh": force_fresh, "slots": slots})
         return {"booking_options": []}
 
     monkeypatch.setattr(backend_main, "fetch_serpapi_json", fake_fetch)
@@ -182,6 +181,7 @@ async def test_booking_lookup_sends_only_token_context(monkeypatch):
             "gl": "us",
         },
         "force_fresh": False,
+        "slots": backend_main.serpapi_booking_slots,
     }
 
 
@@ -204,7 +204,7 @@ def test_find_booking_request_searches_nested_booking_options():
     }
 
 
-def test_parse_serpapi_results_maps_booking_get_and_post_actions():
+def test_parse_serpapi_results_maps_flights_and_booking_tokens():
     route = FlightRoute("LAX", "JFK", date(2026, 6, 12))
     serpapi_payload = {
         "best_flights": [
@@ -220,7 +220,7 @@ def test_parse_serpapi_results_maps_booking_get_and_post_actions():
                 "total_duration": 370,
                 "price": 249,
                 "airline_logo": "https://cdn.example.com/b6-itinerary.png",
-                "booking_token": "token-get",
+                "booking_token": "token-1",
             },
             {
                 "flights": [
@@ -232,16 +232,10 @@ def test_parse_serpapi_results_maps_booking_get_and_post_actions():
                 ],
                 "total_duration": 410,
                 "price": 275,
-                "booking_token": "token-post",
             },
         ]
     }
-    booking_requests = {
-        "token-get": BookingRequest(method="GET", url="https://partner.example/direct"),
-        "token-post": BookingRequest(method="POST", url="https://www.google.com/travel/clk/f", post_data="x=1"),
-    }
-
-    result = parse_serpapi_results(serpapi_payload, route, booking_requests)
+    result = parse_serpapi_results(serpapi_payload, route)
 
     assert result is not None
     assert result.origin == "LAX"
@@ -249,9 +243,5 @@ def test_parse_serpapi_results_maps_booking_get_and_post_actions():
     assert len(result.flights) == 2
     assert result.flights[0].airline == "JetBlue"
     assert result.flights[0].airline_logo_url == "https://cdn.example.com/b6-itinerary.png"
-    assert result.flights[0].booking_url == "https://partner.example/direct"
-    assert result.flights[0].booking_request is not None
-    assert result.flights[0].booking_request.method == "GET"
-    assert result.flights[1].booking_request is not None
-    assert result.flights[1].booking_request.method == "POST"
-    assert result.flights[1].booking_url is None
+    assert result.flights[0].booking_token == "token-1"
+    assert result.flights[1].booking_token is None

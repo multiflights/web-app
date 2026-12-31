@@ -5,12 +5,6 @@ export interface FlightSegment {
   end_time: string;
 }
 
-export interface BookingRequest {
-  method: 'GET' | 'POST';
-  url: string;
-  post_data?: string | null;
-}
-
 export interface Flight {
   /** Represents a single flight route that can consist of multiple segments */
   airline: string;
@@ -19,8 +13,8 @@ export interface Flight {
   segments: FlightSegment[];
   return_segments?: FlightSegment[] | null;
   duration_minutes: number;
-  booking_url?: string | null;
-  booking_request?: BookingRequest | null;
+  /** Exchanged for a booking link by the backend when the user selects the flight */
+  booking_token?: string | null;
 }
 
 export interface FlightSearchResult {

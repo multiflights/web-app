@@ -40,6 +40,10 @@ function getInitialInputs(): SearchInputState {
   return { ...inputs, ...sanitizeSearchDates(inputs.dates, inputs.returnDates) };
 }
 
+const HTTP_TOO_MANY_REQUESTS = 429;
+/** Set by the backend when some routes are missing or incomplete. */
+const QUOTA_LIMITED_ROUTES_HEADER = 'X-Quota-Limited-Routes';
+
 export default function App() {
   const { allAirports, loading: airportsLoading } = useAirports();
   const [origins, setOrigins] = useState<string[]>(() => getInitialInputs().origins);
@@ -138,10 +142,28 @@ export default function App() {
         body: JSON.stringify(searchQuery)
       });
 
+      if (response.status === HTTP_TOO_MANY_REQUESTS) {
+        setResults([]);
+        setStatus({
+          variant: 'error',
+          message: 'The flight data limit has been reached. Please try again later.',
+        });
+        return;
+      }
       if (!response.ok) throw new Error('Search failed');
 
       const data: FlightSearchResult[] = await response.json();
       setResults(data);
+
+      const quotaLimitedRoutes = Number(response.headers.get(QUOTA_LIMITED_ROUTES_HEADER));
+      if (quotaLimitedRoutes > 0) {
+        setStatus({
+          variant: 'error',
+          message: `Results are incomplete: the flight data limit was reached for ${quotaLimitedRoutes} route${quotaLimitedRoutes === 1 ? '' : 's'}. Please try again later.`,
+        });
+        return;
+      }
+
       setStatus({
         variant: data.length > 0 ? 'success' : 'neutral',
         message: data.length > 0

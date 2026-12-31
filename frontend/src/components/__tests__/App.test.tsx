@@ -13,7 +13,7 @@ const flightResults: FlightSearchResult[] = [
       {
         airline: 'AA',
         airline_logo_url: null,
-        booking_url: 'https://partner.example/direct-booking',
+        booking_token: 'booking-token',
         price: 245.33,
         duration_minutes: 375,
         segments: [
@@ -28,6 +28,8 @@ const flightResults: FlightSearchResult[] = [
     ],
   },
 ];
+
+let searchResponse = () => Response.json(flightResults);
 
 const setUrl = (search: string) => {
   window.history.pushState({}, '', search || '/');
@@ -59,6 +61,7 @@ const airports = [
 
 describe('App URL-synced search state', () => {
   beforeEach(() => {
+    searchResponse = () => Response.json(flightResults);
     setUrl('/');
     window.localStorage.clear();
     vi.stubGlobal(
@@ -69,7 +72,7 @@ describe('App URL-synced search state', () => {
           return Promise.resolve({ ok: true, json: () => Promise.resolve(airports) } as Response);
         }
         if (url.includes('/search')) {
-          return Promise.resolve({ ok: true, json: () => Promise.resolve(flightResults) } as Response);
+          return Promise.resolve(searchResponse());
         }
         return Promise.reject(new Error(`unexpected fetch: ${url}`));
       })
@@ -118,6 +121,28 @@ describe('App URL-synced search state', () => {
     });
 
     await screen.findByText('1 route option found');
+  });
+
+  it('explains when the flight data limit blocked the whole search', async () => {
+    searchResponse = () => Response.json({ detail: 'limit' }, { status: 429 });
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-06-01');
+
+    render(<App />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('flight data limit has been reached');
+  });
+
+  it('shows partial results with a warning when the limit blocked some routes', async () => {
+    searchResponse = () =>
+      Response.json(flightResults, { headers: { 'X-Quota-Limited-Routes': '3' } });
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-06-01');
+
+    render(<App />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Results are incomplete: the flight data limit was reached for 3 routes'
+    );
+    expect(screen.getAllByRole('button', { name: 'Select' }).length).toBeGreaterThan(0);
   });
 
   it('hydrates and auto-refetches a single-day search (start only, no end)', async () => {
