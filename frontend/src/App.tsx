@@ -6,7 +6,6 @@ import { ResultsPanel } from './components/ResultsPanel';
 import type { SearchStatus } from './components/StatusMessage';
 import type {FlightSearchResult} from './types/flight-search-result';
 import type {FlightSearchQuery} from './types/flight-search-query';
-import { config } from './config';
 import {
   buildSearchParams,
   hasAnySearchParam,
@@ -15,6 +14,7 @@ import {
   sanitizeSearchDates,
   type SearchInputState,
 } from './lib/urlSearchState';
+import { searchFlights } from './lib/searchStatus';
 import { getDatesInRange } from './lib/dateRange';
 import { loadDraftInputs, saveDraftInputs } from './lib/draftStorage';
 import { CurrencyProvider } from './hooks/useCurrency';
@@ -131,32 +131,12 @@ export default function App() {
       ...(selectedReturnDates.length > 0 ? { return_dates: selectedReturnDates } : {}),
     };
 
-    try {
-      const response = await fetch(`${config.apiUrl}/search`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(searchQuery)
-      });
-
-      if (!response.ok) throw new Error('Search failed');
-
-      const data: FlightSearchResult[] = await response.json();
-      setResults(data);
-      setStatus({
-        variant: data.length > 0 ? 'success' : 'neutral',
-        message: data.length > 0
-          ? `${data.length} route option${data.length === 1 ? '' : 's'} found`
-          : 'No flights found for this search.',
-      });
-    } catch (err) {
-      console.error("Search failed", err);
-      setStatus({
-        variant: 'error',
-        message: 'Search failed. Please try again.',
-      });
-    } finally {
-      setLoading(false);
-    }
+    // A failed search has no results, so flights of the previous search never
+    // stay on screen as if they answered this one.
+    const outcome = await searchFlights(searchQuery);
+    setResults(outcome.results);
+    setStatus(outcome.status);
+    setLoading(false);
   };
 
   const handleSearch = () => runSearch({ origins, destinations, dates, returnDates });
