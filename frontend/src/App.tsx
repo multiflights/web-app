@@ -7,7 +7,6 @@ import { ResultsPanel } from './components/ResultsPanel';
 import type { SearchStatus } from './components/StatusMessage';
 import type {FlightSearchResult} from './types/flight-search-result';
 import type {FlightSearchQuery} from './types/flight-search-query';
-import { config } from './config';
 import {
   buildSearchParams,
   hasAnySearchParam,
@@ -16,6 +15,7 @@ import {
   sanitizeSearchDates,
   type SearchInputState,
 } from './lib/urlSearchState';
+import { searchFlights } from './lib/searchStatus';
 import { getDatesInRange } from './lib/dateRange';
 import { loadDraftInputs, saveDraftInputs } from './lib/draftStorage';
 import { CurrencyProvider } from './hooks/useCurrency';
@@ -40,10 +40,6 @@ function getInitialInputs(): SearchInputState {
   const inputs = hasAnySearchParam(fromUrl) ? fromUrl : loadDraftInputs();
   return { ...inputs, ...sanitizeSearchDates(inputs.dates, inputs.returnDates) };
 }
-
-const HTTP_TOO_MANY_REQUESTS = 429;
-/** Set by the backend when some routes are missing or incomplete. */
-const QUOTA_LIMITED_ROUTES_HEADER = 'X-Quota-Limited-Routes';
 
 export default function App() {
   const { allAirports, loading: airportsLoading } = useAirports();
@@ -160,50 +156,12 @@ export default function App() {
       ...(selectedReturnDates.length > 0 ? { return_dates: selectedReturnDates } : {}),
     };
 
-    try {
-      const response = await fetch(`${config.apiUrl}/search`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(searchQuery)
-      });
-
-      if (response.status === HTTP_TOO_MANY_REQUESTS) {
-        setResults([]);
-        setStatus({
-          variant: 'error',
-          message: 'The flight data limit has been reached. Please try again later.',
-        });
-        return;
-      }
-      if (!response.ok) throw new Error('Search failed');
-
-      const data: FlightSearchResult[] = await response.json();
-      setResults(data);
-
-      const quotaLimitedRoutes = Number(response.headers.get(QUOTA_LIMITED_ROUTES_HEADER));
-      if (quotaLimitedRoutes > 0) {
-        setStatus({
-          variant: 'error',
-          message: `Results are incomplete: the flight data limit was reached for ${quotaLimitedRoutes} route${quotaLimitedRoutes === 1 ? '' : 's'}. Please try again later.`,
-        });
-        return;
-      }
-
-      setStatus({
-        variant: data.length > 0 ? 'success' : 'neutral',
-        message: data.length > 0
-          ? `${data.length} route option${data.length === 1 ? '' : 's'} found`
-          : 'No flights found for this search.',
-      });
-    } catch (err) {
-      console.error("Search failed", err);
-      setStatus({
-        variant: 'error',
-        message: 'Search failed. Please try again.',
-      });
-    } finally {
-      setLoading(false);
-    }
+    // A failed search has no results, so flights of the previous search never
+    // stay on screen as if they answered this one.
+    const outcome = await searchFlights(searchQuery);
+    setResults(outcome.results);
+    setStatus(outcome.status);
+    setLoading(false);
   };
 
   const handleSearch = () => runSearch({ origins, destinations, dates, returnDates });

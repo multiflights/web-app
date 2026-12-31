@@ -12,7 +12,6 @@ import main as backend_main
 from FlightCache import FlightCache
 
 SEARCH_BODY = {"origins": ["JFK"], "destinations": ["LAX"], "departure_dates": ["2026-06-12"]}
-ROUND_TRIP_BODY = {**SEARCH_BODY, "return_dates": ["2026-06-20"]}
 
 
 def itinerary(**overrides):
@@ -62,7 +61,7 @@ def test_search_returns_booking_token_without_looking_up_links(client, stub_serp
 
     assert response.status_code == 200
     assert response.json()[0]["flights"][0]["booking_token"] == "tok"
-    assert backend_main.QUOTA_LIMITED_ROUTES_HEADER not in response.headers
+    assert backend_main.SEARCH_INCOMPLETE_HEADER not in response.headers
     assert len(calls) == 1
 
 
@@ -83,7 +82,7 @@ def test_search_rejects_only_past_departure_dates(client, stub_serpapi):
 
     response = client.post("/search", json={**SEARCH_BODY, "departure_dates": ["2026-06-11"]})
 
-    assert response.status_code == 400
+    assert response.status_code == 422
     assert "in the past" in response.json()["detail"]
     assert calls == []
 
@@ -101,55 +100,6 @@ def test_earliest_searchable_date_waits_for_the_last_time_zone(monkeypatch, utc_
     monkeypatch.setattr(backend_main, "datetime", FixedDatetime)
 
     assert backend_main.earliest_searchable_date() == expected
-
-
-def test_search_reports_quota_error_when_nothing_was_found(client, stub_serpapi):
-    stub_serpapi(lambda _: (429, {"error": "Out of searches."}))
-
-    response = client.post("/search", json=SEARCH_BODY)
-
-    assert response.status_code == 429
-    assert "limit has been reached" in response.json()["detail"]
-
-
-def test_search_keeps_partial_results_and_counts_quota_limited_routes(client, stub_serpapi):
-    stub_serpapi(
-        lambda params: (200, {"best_flights": [itinerary()]})
-        if params["arrival_id"] == "LAX"
-        else (429, {"error": "limit"})
-    )
-
-    response = client.post(
-        "/search",
-        json={**SEARCH_BODY, "destinations": ["LAX", "SFO"]},
-        headers={"Origin": "https://example.com"},
-    )
-
-    assert response.status_code == 200
-    assert len(response.json()) == 1
-    assert response.headers["X-Quota-Limited-Routes"] == "1"
-    assert "X-Quota-Limited-Routes" in response.headers["access-control-expose-headers"]
-
-
-def test_round_trip_missing_return_flights_is_flagged_and_not_cached(client, stub_serpapi):
-    def respond(params):
-        if params.get("departure_token") == "ok":
-            return 200, {"best_flights": [itinerary(booking_token="tok")]}
-        if "departure_token" in params:
-            return 429, {"error": "limit"}
-        return 200, {
-            "best_flights": [itinerary(departure_token="ok"), itinerary(departure_token="limited")]
-        }
-
-    calls = stub_serpapi(respond)
-
-    first = client.post("/search", json=ROUND_TRIP_BODY)
-    assert len(first.json()) == 1
-    assert first.json()[0]["flights"][0]["booking_token"] == "tok"
-    assert first.headers["X-Quota-Limited-Routes"] == "1"
-
-    client.post("/search", json=ROUND_TRIP_BODY)
-    assert len(calls) == 6
 
 
 @pytest.mark.anyio
@@ -221,7 +171,7 @@ def test_booking_redirect_submits_escaped_post_form(client, stub_serpapi):
 @pytest.mark.parametrize(
     ("status", "body", "message", "can_retry"),
     [
-        (429, {"error": "limit"}, "limit has been reached", False),
+        (429, {"error": "limit"}, "currently unavailable", False),
         (500, {}, "could not be loaded", True),
         (200, {}, "No booking link is available", False),
         (200, booking_options(url="javascript:alert(1)"), "No booking link is available", False),

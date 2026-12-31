@@ -6,13 +6,14 @@ import warnings
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from enum import Enum, auto
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Form, HTTPException, Response
+from fastapi import FastAPI, Form, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -29,25 +30,17 @@ SERPAPI_RETRY_BACKOFF_SECONDS = 0.5
 SERPAPI_MAX_CONCURRENT_SEARCHES = 10
 SERPAPI_MAX_CONCURRENT_BOOKINGS = 2
 SERPAPI_FLIGHT_LIMIT = 5
+# SerpApi sets this status even when Google has no results, and then adds an "error" text.
+SERPAPI_STATUS_SUCCESS = "Success"
+SEARCH_INCOMPLETE_HEADER = "X-Search-Incomplete"
 # Covers waiting for a slot as well as the SerpApi call, because a user is watching.
 BOOKING_LOOKUP_TIMEOUT_SECONDS = 15
-QUOTA_LIMITED_ROUTES_HEADER = "X-Quota-Limited-Routes"
 # The last time zone to reach a new day.
 LATEST_TIME_ZONE = timezone(timedelta(hours=-12))
 
 # Booking clicks have their own slots so that a large search cannot delay them.
 serpapi_search_slots = asyncio.Semaphore(SERPAPI_MAX_CONCURRENT_SEARCHES)
 serpapi_booking_slots = asyncio.Semaphore(SERPAPI_MAX_CONCURRENT_BOOKINGS)
-
-
-class SerpApiQuotaError(RuntimeError):
-    """SerpApi refused a call: hourly throughput or monthly searches are used up."""
-
-
-@dataclass(frozen=True)
-class RouteSearchOutcome:
-    result: Dict[str, Any] | None
-    quota_limited: bool = False
 
 
 class MissingConfigurationWarning(UserWarning):
@@ -57,6 +50,40 @@ class MissingConfigurationWarning(UserWarning):
     escalate it, e.g. ``warnings.simplefilter("error", MissingConfigurationWarning)``
     to turn it into a hard startup failure later.
     """
+
+
+class SearchFailureKind(Enum):
+    """Why a SerpApi lookup failed, as far as it matters to the visitor."""
+
+    TEMPORARY = auto()  # Timeout or outage: retrying soon can help.
+    UNAVAILABLE = auto()  # Quota, rate limit or API key: only the operator can help.
+    INVALID_REQUEST = auto()  # SerpApi rejected the airports or dates.
+
+
+SERPAPI_FAILURE_KIND_BY_STATUS = {
+    status.HTTP_400_BAD_REQUEST: SearchFailureKind.INVALID_REQUEST,
+    status.HTTP_401_UNAUTHORIZED: SearchFailureKind.UNAVAILABLE,
+    status.HTTP_403_FORBIDDEN: SearchFailureKind.UNAVAILABLE,
+    status.HTTP_429_TOO_MANY_REQUESTS: SearchFailureKind.UNAVAILABLE,
+}
+
+
+class SerpApiError(RuntimeError):
+    """A failed SerpApi lookup. The message is for the log, never for a response."""
+
+    def __init__(self, message: str, kind: SearchFailureKind = SearchFailureKind.TEMPORARY):
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class RouteOutcome:
+    """Keeps a route without flights distinguishable from a route that failed."""
+
+    result: Dict[str, Any] | None = None
+    failures: tuple[SearchFailureKind, ...] = ()
+    # False when nothing is known about the route because its lookups failed.
+    answered: bool = True
 
 
 def load_environment_file() -> None:
@@ -112,7 +139,7 @@ load_environment_file()
 async def lifespan(app: FastAPI):
     if not os.environ.get("SERPAPI_KEY"):
         warnings.warn(
-            "SERPAPI_KEY is not set. Flight searches will return HTTP 500 until it "
+            "SERPAPI_KEY is not set. Flight searches will return HTTP 503 until it "
             "is configured in backend/environment.env or exported in the environment.",
             MissingConfigurationWarning,
             stacklevel=2,
@@ -137,7 +164,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=[QUOTA_LIMITED_ROUTES_HEADER],
+    expose_headers=[SEARCH_INCOMPLETE_HEADER],
 )
 
 
@@ -184,14 +211,13 @@ async def render_booking_outcome(booking_token: str) -> str:
             fetch_booking_request(booking_token),
             timeout=BOOKING_LOOKUP_TIMEOUT_SECONDS,
         )
-    except SerpApiQuotaError as error:
-        print(f"Booking lookup hit the SerpApi quota: {error}", flush=True)
-        return render_booking_error("The flight data limit has been reached. Please try again later.")
     except asyncio.TimeoutError:
         return render_booking_error("Finding the booking link took too long.", retry_token=booking_token)
     except Exception as error:
         # The response has already started, so the page itself must report the failure.
         print(f"Booking lookup failed: {error}", flush=True)
+        if failure_kind(error) is SearchFailureKind.UNAVAILABLE:
+            return render_booking_error("Booking is currently unavailable. Please try again later.")
         return render_booking_error("The booking link could not be loaded.", retry_token=booking_token)
 
     if booking_request is None or not is_https_url(booking_request.url):
@@ -317,12 +343,13 @@ async def fetch_serpapi_json(
             raise_serpapi_request_error(error, request_params)
 
     if response is None:
-        raise RuntimeError("SerpApi request ended without a response.")
+        raise SerpApiError("SerpApi request ended without a response.")
 
     payload = response.json()
-    if payload.get("error"):
+    search_status = (payload.get("search_metadata") or {}).get("status")
+    if payload.get("error") and search_status != SERPAPI_STATUS_SUCCESS:
         sanitized = redact_sensitive_params(request_params)
-        raise RuntimeError(f"SerpApi returned an error; params={sanitized}; error={payload['error']}")
+        raise SerpApiError(f"SerpApi returned an error; params={sanitized}; error={payload['error']}")
 
     return payload
 
@@ -352,9 +379,9 @@ def raise_serpapi_request_error(
     if response_body:
         details += f"; response_body={response_body}"
 
+    kind = SERPAPI_FAILURE_KIND_BY_STATUS.get(status_code, SearchFailureKind.TEMPORARY)
     # "from None" keeps the httpx error, and so the API key, out of tracebacks.
-    error_class = SerpApiQuotaError if status_code == httpx.codes.TOO_MANY_REQUESTS else RuntimeError
-    raise error_class(details) from None
+    raise SerpApiError(details, kind) from None
 
 
 async def fetch_booking_request(
@@ -540,14 +567,18 @@ def parse_serpapi_results(
     )
 
 
+def failure_kind(error: Exception) -> SearchFailureKind:
+    return error.kind if isinstance(error, SerpApiError) else SearchFailureKind.TEMPORARY
+
+
 async def fetch_single_route(
     origin: str,
     dest: str,
     outbound_date: str,
     route: FlightRoute,
     return_date: str | None = None,
-) -> RouteSearchOutcome:
-    quota_limited = False
+) -> RouteOutcome:
+    failures: tuple[SearchFailureKind, ...] = ()
     try:
         search_params = {
             "departure_id": origin,
@@ -583,6 +614,13 @@ async def fetch_single_route(
                 return_exceptions=True,
             )
 
+            return_errors = [payload for payload in return_payloads if isinstance(payload, Exception)]
+            for error in return_errors:
+                print(f"SerpApi return flights failed for {origin}->{dest}: {error}")
+            failures = tuple(failure_kind(error) for error in return_errors)
+            if return_errors and len(return_errors) == len(return_payloads):
+                return RouteOutcome(failures=failures, answered=False)
+
             combined_itineraries = []
             for outbound_itinerary, return_payload in zip(
                 [
@@ -593,8 +631,6 @@ async def fetch_single_route(
                 return_payloads,
             ):
                 if isinstance(return_payload, Exception):
-                    quota_limited = quota_limited or isinstance(return_payload, SerpApiQuotaError)
-                    print(f"SerpApi return flights failed for {origin}->{dest}: {return_payload}", flush=True)
                     continue
                 return_itineraries = (
                     (return_payload.get("best_flights") or [])
@@ -628,38 +664,57 @@ async def fetch_single_route(
             search_payload = {"best_flights": combined_itineraries[:SERPAPI_FLIGHT_LIMIT]}
 
         flights = parse_serpapi_results(search_payload, route)
-        if flights:
-            flight_dicts = flights.model_dump()
-            # Caching a quota-limited result would hide the missing flights until it expires.
-            if not quota_limited:
-                flight_cache.set(route, flight_dicts)
-            return RouteSearchOutcome(flight_dicts, quota_limited)
+        if not flights:
+            return RouteOutcome(failures=failures)
 
-    except SerpApiQuotaError as error:
-        quota_limited = True
-        print(f"SerpApi quota reached for {origin}->{dest}: {error}", flush=True)
+        flight_dicts = flights.model_dump()
+        # A cached incomplete result would come back without its warning and
+        # keep a retry from finding the missing flights.
+        if not failures:
+            flight_cache.set(route, flight_dicts)
+        return RouteOutcome(result=flight_dicts, failures=failures)
+
     except Exception as error:
-        print(f"SerpApi error for {origin}->{dest}: {error}", flush=True)
+        print(f"SerpApi error for {origin}->{dest}: {error}")
+        return RouteOutcome(failures=(*failures, failure_kind(error)), answered=False)
 
-    return RouteSearchOutcome(None, quota_limited)
+
+def total_failure_response(outcomes: List[RouteOutcome]) -> HTTPException | None:
+    """Return the error to send when no route was answered, otherwise None."""
+    if not outcomes or any(outcome.answered for outcome in outcomes):
+        return None
+
+    kinds = {kind for outcome in outcomes for kind in outcome.failures}
+    if SearchFailureKind.UNAVAILABLE in kinds:
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Flight search is currently unavailable.",
+        )
+    if kinds == {SearchFailureKind.INVALID_REQUEST}:
+        return HTTPException(status_code=422, detail="The search was rejected as invalid.")
+    return HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="The flight search failed temporarily.",
+    )
 
 
 @app.post("/search")
 async def search_flights(query: FlightSearchQuery, response: Response):
     if not os.environ.get("SERPAPI_KEY"):
+        print("Search rejected: SERPAPI_KEY is not configured on the server.")
         raise HTTPException(
-            status_code=500,
-            detail="SERPAPI_KEY is not configured on the server.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Flight search is currently unavailable.",
         )
     earliest_date = earliest_searchable_date()
     departure_dates = [day for day in query.departure_dates if day >= earliest_date]
     if not departure_dates:
-        raise HTTPException(status_code=400, detail="All departure dates are in the past.")
+        raise HTTPException(status_code=422, detail="All departure dates are in the past.")
     query = query.model_copy(update={"departure_dates": departure_dates})
 
     try:
         tasks = []
-        results = []
+        outcomes: List[RouteOutcome] = []
         all_routes = list(parse_query(query))
 
         for origin, dest, departure_date, return_date in all_routes:
@@ -667,7 +722,7 @@ async def search_flights(query: FlightSearchQuery, response: Response):
             cached_data = flight_cache.get(route)
 
             if cached_data:
-                results.append(cached_data)
+                outcomes.append(RouteOutcome(result=cached_data))
                 continue
 
             task = asyncio.create_task(
@@ -683,18 +738,15 @@ async def search_flights(query: FlightSearchQuery, response: Response):
             await asyncio.sleep(0.1)
 
         if tasks:
-            outcomes = await asyncio.gather(*tasks)
-            results.extend(outcome.result for outcome in outcomes if outcome.result is not None)
+            outcomes.extend(await asyncio.gather(*tasks))
 
-            quota_limited_routes = sum(outcome.quota_limited for outcome in outcomes)
-            if quota_limited_routes and not results:
-                raise HTTPException(
-                    status_code=429,
-                    detail="The flight data limit has been reached. Please try again later.",
-                )
-            if quota_limited_routes:
-                response.headers[QUOTA_LIMITED_ROUTES_HEADER] = str(quota_limited_routes)
+        total_failure = total_failure_response(outcomes)
+        if total_failure:
+            raise total_failure
+        if any(outcome.failures for outcome in outcomes):
+            response.headers[SEARCH_INCOMPLETE_HEADER] = "true"
 
+        results = [outcome.result for outcome in outcomes if outcome.result is not None]
         results.sort(key=lambda result: result["flights"][0]["price"])
         return results[:6]
 
@@ -702,7 +754,7 @@ async def search_flights(query: FlightSearchQuery, response: Response):
         raise
     except Exception as error:
         print(f"Error: {error}")
-        raise HTTPException(status_code=500, detail=str(error))
+        raise HTTPException(status_code=500, detail="The flight search failed.") from None
 
 
 async def cache_cleaner():
