@@ -57,8 +57,13 @@ const airports = [
   { iata: 'SFO', name: 'San Francisco' },
 ];
 
+const respondWithFlights = () => Promise.resolve(new Response(JSON.stringify(flightResults)));
+
+let searchResponse: () => Promise<Response>;
+
 describe('App URL-synced search state', () => {
   beforeEach(() => {
+    searchResponse = respondWithFlights;
     setUrl('/');
     window.localStorage.clear();
     vi.stubGlobal(
@@ -69,7 +74,7 @@ describe('App URL-synced search state', () => {
           return Promise.resolve({ ok: true, json: () => Promise.resolve(airports) } as Response);
         }
         if (url.includes('/search')) {
-          return Promise.resolve({ ok: true, json: () => Promise.resolve(flightResults) } as Response);
+          return searchResponse();
         }
         return Promise.reject(new Error(`unexpected fetch: ${url}`));
       })
@@ -247,5 +252,46 @@ describe('App URL-synced search state', () => {
       expect(searchCalls()).toHaveLength(0);
     });
     expect(window.location.search).not.toContain('start');
+  });
+
+  it('warns about an incomplete search but still shows its flights', async () => {
+    searchResponse = () =>
+      Promise.resolve(
+        new Response(JSON.stringify(flightResults), { headers: { 'X-Search-Incomplete': 'true' } })
+      );
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-06-01');
+
+    render(<App />);
+
+    expect(await screen.findByText(/^1 route option found\. Some routes/)).toBeInTheDocument();
+    expect(screen.queryByText('No results yet.')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      'the backend reports a failure',
+      () => Promise.resolve(new Response('{}', { status: 503 })),
+      'Flight search is currently unavailable. Please try again later.',
+    ],
+    [
+      'the backend does not respond',
+      () => Promise.reject(new TypeError('Failed to fetch')),
+      'The flight search did not respond. Please check your connection and try again.',
+    ],
+  ])('clears the previous results when %s', async (_name, failingResponse, message) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-06-01');
+    render(<App />);
+    await screen.findByText('1 route option found');
+    expect(screen.queryByText('No results yet.')).not.toBeInTheDocument();
+
+    searchResponse = failingResponse;
+    fireEvent.click(screen.getByRole('button', { name: /^search$/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.getByText('No results yet.')).toBeInTheDocument();
+    // The user can retry right away.
+    expect(screen.getByRole('button', { name: /^search$/i })).toBeEnabled();
+    vi.mocked(console.error).mockRestore();
   });
 });
