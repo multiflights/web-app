@@ -39,7 +39,7 @@ const flightResults: FlightSearchResult[] = [
       {
         airline: 'AA',
         airline_logo_url: 'https://cdn.example.com/aa.png',
-        booking_url: 'https://partner.example/direct-booking',
+        booking_token: 'booking-token',
         price: 245.33,
         duration_minutes: 375,
         segments: [
@@ -204,9 +204,23 @@ describe('layout components', () => {
     expect(screen.getAllByText('$245').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Direct').length).toBeGreaterThan(0);
     expect(screen.getAllByText('6h 15m').length).toBeGreaterThan(0);
-    expect(screen.getAllByRole('link', { name: 'Select' })).toSatisfy((links: HTMLElement[]) =>
-      links.every(link => link.getAttribute('href') === 'https://partner.example/direct-booking')
-    );
+    for (const button of screen.getAllByRole('button', { name: 'Select' })) {
+      const form = button.closest('form')!;
+      expect(form.getAttribute('action')).toMatch(/\/booking\/redirect$/);
+      expect(form).toHaveAttribute('method', 'post');
+      expect(form).toHaveAttribute('target', '_blank');
+      expect(new FormData(form).get('booking_token')).toBe('booking-token');
+    }
+  });
+
+  it('disables Select when a flight has no booking token', () => {
+    const [combo] = flightResults;
+    const flights = [{ ...combo.flights[0], booking_token: null }];
+    renderWithCurrency(<ResultsPanel results={[{ ...combo, flights }]} />);
+
+    for (const button of screen.getAllByRole('button', { name: 'Select' })) {
+      expect(button).toBeDisabled();
+    }
   });
 
   it('renders airline and price exactly once in each card layout variant', () => {
@@ -216,6 +230,6 @@ describe('layout components', () => {
     // duplicate the airline mark or the price within itself.
     expect(screen.getAllByAltText('AA logo')).toHaveLength(2);
     expect(screen.getAllByText('$245')).toHaveLength(2);
-    expect(screen.getAllByRole('link', { name: 'Select' })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: 'Select' })).toHaveLength(2);
   });
 });

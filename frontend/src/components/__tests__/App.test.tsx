@@ -13,7 +13,7 @@ const flightResults: FlightSearchResult[] = [
       {
         airline: 'AA',
         airline_logo_url: null,
-        booking_url: 'https://partner.example/direct-booking',
+        booking_token: 'booking-token',
         price: 245.33,
         duration_minutes: 375,
         segments: [
@@ -63,6 +63,8 @@ let searchResponse: () => Promise<Response>;
 
 describe('App URL-synced search state', () => {
   beforeEach(() => {
+    // Only Date is faked, so waitFor and friends keep using real timers.
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-05-15T12:00:00') });
     searchResponse = respondWithFlights;
     setUrl('/');
     window.localStorage.clear();
@@ -82,6 +84,7 @@ describe('App URL-synced search state', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     setUrl('/');
     window.localStorage.clear();
@@ -123,6 +126,42 @@ describe('App URL-synced search state', () => {
     });
 
     await screen.findByText('1 route option found');
+  });
+
+  it('does not search when every departure date in the URL is in the past', async () => {
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-05-10&end=2026-05-14');
+
+    render(<App />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('departure dates are in the past');
+    expect(searchCalls()).toHaveLength(0);
+    expect(window.location.search).toContain('start=2026-05-10&end=2026-05-14');
+  });
+
+  it('searches only today and later when the URL range starts in the past', async () => {
+    setUrl('/?origins=JFK&destinations=LAX&start=2026-05-13&end=2026-05-16');
+
+    render(<App />);
+
+    await screen.findByText('1 route option found');
+    const body = JSON.parse(String(searchCalls()[0][1]?.body));
+    expect(body.departure_dates).toEqual(['2026-05-15', '2026-05-16']);
+    expect(window.location.search).toContain('start=2026-05-15&end=2026-05-16');
+    expect(screen.getByText(/May 15/)).toBeInTheDocument();
+  });
+
+  it('keeps a round trip valid when correcting a range that starts in the past', async () => {
+    setUrl(
+      '/?origins=JFK&destinations=LAX&start=2026-05-13&end=2026-05-16'
+      + '&returnStart=2026-05-14&returnEnd=2026-05-17'
+    );
+
+    render(<App />);
+
+    await screen.findByText('1 route option found');
+    expect(window.location.search).toContain(
+      'start=2026-05-15&end=2026-05-16&returnStart=2026-05-15&returnEnd=2026-05-17'
+    );
   });
 
   it('hydrates and auto-refetches a single-day search (start only, no end)', async () => {

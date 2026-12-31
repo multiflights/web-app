@@ -1,20 +1,21 @@
 import asyncio
 import html
 import os
+import time
 import warnings
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, AsyncIterator, Dict, List
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, Form, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import StreamingResponse
 
 from FlightCache import FlightCache
 from data.FlightRoute import FlightRoute
@@ -26,12 +27,20 @@ SERPAPI_CONNECT_TIMEOUT_SECONDS = 10
 SERPAPI_READ_TIMEOUT_SECONDS = 45
 SERPAPI_READ_TIMEOUT_RETRIES = 1
 SERPAPI_RETRY_BACKOFF_SECONDS = 0.5
-SERPAPI_MAX_CONCURRENT_REQUESTS = 4
+SERPAPI_MAX_CONCURRENT_SEARCHES = 10
+SERPAPI_MAX_CONCURRENT_BOOKINGS = 2
 SERPAPI_FLIGHT_LIMIT = 5
 # SerpApi sets this status even when Google has no results, and then adds an "error" text.
 SERPAPI_STATUS_SUCCESS = "Success"
 SEARCH_INCOMPLETE_HEADER = "X-Search-Incomplete"
-serpapi_request_semaphore = asyncio.Semaphore(SERPAPI_MAX_CONCURRENT_REQUESTS)
+# Covers waiting for a slot as well as the SerpApi call, because a user is watching.
+BOOKING_LOOKUP_TIMEOUT_SECONDS = 15
+# The last time zone to reach a new day.
+LATEST_TIME_ZONE = timezone(timedelta(hours=-12))
+
+# Booking clicks have their own slots so that a large search cannot delay them.
+serpapi_search_slots = asyncio.Semaphore(SERPAPI_MAX_CONCURRENT_SEARCHES)
+serpapi_booking_slots = asyncio.Semaphore(SERPAPI_MAX_CONCURRENT_BOOKINGS)
 
 
 class MissingConfigurationWarning(UserWarning):
@@ -169,51 +178,135 @@ async def get_status():
     }
 
 
-@app.post("/booking/redirect", response_class=HTMLResponse)
-async def booking_redirect(
-    method: str = Form(...),
-    url: str = Form(...),
-    post_data: str = Form(""),
-):
-    booking_request = BookingRequest(method=method, url=url, post_data=post_data or None)
-    parsed_url = urlparse(booking_request.url)
-    if parsed_url.scheme != "https" or not parsed_url.netloc:
-        raise HTTPException(status_code=400, detail="Invalid booking URL.")
+BOOKING_PAGE_START = (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+    "<title>Opening booking page</title></head>"
+    '<body><p id="pending" role="status">Finding your booking link…</p>'
+)
+BOOKING_PAGE_END = "</body></html>"
+HIDE_PENDING_MESSAGE = "<style>#pending{display:none}</style>"
 
-    if booking_request.method == "GET":
-        escaped_url = html.escape(booking_request.url, quote=True)
-        return HTMLResponse(
-            f"<!doctype html><html><head><meta http-equiv=\"refresh\" content=\"0;url={escaped_url}\"></head>"
-            f"<body><p>Redirecting to booking…</p><p><a href=\"{escaped_url}\">Continue</a></p></body></html>"
-        )
 
-    if not booking_request.post_data:
-        raise HTTPException(status_code=400, detail="POST booking request is missing form data.")
-
-    form_fields = "\n".join(
-        (
-            f'<input type="hidden" name="{html.escape(key, quote=True)}" '
-            f'value="{html.escape(value, quote=True)}" />'
-        )
-        for key, value in parse_qsl(booking_request.post_data, keep_blank_values=True)
+@app.post("/booking/redirect")
+async def booking_redirect(booking_token: str = Form(..., min_length=1)) -> StreamingResponse:
+    """Look up a flight's booking link and forward the browser to it."""
+    return StreamingResponse(
+        stream_booking_page(booking_token),
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
     )
+
+
+async def stream_booking_page(booking_token: str) -> AsyncIterator[str]:
+    # Sent before the lookup so the new tab is not blank while SerpApi responds.
+    yield BOOKING_PAGE_START
+    yield await render_booking_outcome(booking_token)
+    yield BOOKING_PAGE_END
+
+
+async def render_booking_outcome(booking_token: str) -> str:
+    try:
+        booking_request = await asyncio.wait_for(
+            fetch_booking_request(booking_token),
+            timeout=BOOKING_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        return render_booking_error("Finding the booking link took too long.", retry_token=booking_token)
+    except Exception as error:
+        # The response has already started, so the page itself must report the failure.
+        print(f"Booking lookup failed: {error}", flush=True)
+        if failure_kind(error) is SearchFailureKind.UNAVAILABLE:
+            return render_booking_error("Booking is currently unavailable. Please try again later.")
+        return render_booking_error("The booking link could not be loaded.", retry_token=booking_token)
+
+    if booking_request is None or not is_https_url(booking_request.url):
+        return render_booking_error("No booking link is available for this flight.")
+
+    return render_booking_handoff(booking_request)
+
+
+def is_https_url(url: str) -> bool:
+    try:
+        parsed_url = urlparse(url)
+    except ValueError:
+        return False
+    return parsed_url.scheme == "https" and bool(parsed_url.netloc)
+
+
+def render_booking_handoff(booking_request: BookingRequest) -> str:
     escaped_url = html.escape(booking_request.url, quote=True)
+    if booking_request.method == "GET":
+        return (
+            f'<p><a id="booking-handoff" href="{escaped_url}">Continue to booking</a></p>'
+            "<script>location.replace(document.getElementById('booking-handoff').href);</script>"
+        )
 
-    return HTMLResponse(
-        "<!doctype html><html><body>"
-        f'<form id="booking-handoff" action="{escaped_url}" method="post">'
-        f"{form_fields}"
-        "</form>"
-        "<p>Redirecting to booking…</p>"
-        "<script>document.getElementById('booking-handoff').submit();</script>"
-        "</body></html>"
+    form_fields = "".join(
+        f'<input type="hidden" name="{html.escape(key, quote=True)}" '
+        f'value="{html.escape(value, quote=True)}">'
+        for key, value in parse_qsl(booking_request.post_data or "", keep_blank_values=True)
     )
+    return (
+        f'<form id="booking-handoff" action="{escaped_url}" method="post">{form_fields}'
+        "<button>Continue to booking</button></form>"
+        "<script>document.getElementById('booking-handoff').submit();</script>"
+    )
+
+
+def render_booking_error(message: str, retry_token: str | None = None) -> str:
+    retry_form = ""
+    if retry_token:
+        retry_form = (
+            '<form method="post"><input type="hidden" name="booking_token" '
+            f'value="{html.escape(retry_token, quote=True)}"><button>Try again</button></form>'
+        )
+    return (
+        f'{HIDE_PENDING_MESSAGE}<p role="alert">{html.escape(message)} '
+        f"You can also close this tab and choose another flight.</p>{retry_form}"
+    )
+
+
+def describe_serpapi_call(params: Dict[str, Any]) -> str:
+    if "booking_token" in params:
+        return "booking"
+    if "departure_token" in params:
+        return "return"
+    return "search"
+
+
+async def send_serpapi_request(
+    params: Dict[str, Any],
+    timeout: httpx.Timeout,
+    slots: asyncio.Semaphore,
+) -> httpx.Response:
+    """Send one request within the slot limit and log how long it waited and ran."""
+    queued_at = time.perf_counter()
+    async with slots:
+        started_at = time.perf_counter()
+        outcome = "cancelled"
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(SERPAPI_SEARCH_URL, params=params)
+            outcome = str(response.status_code)
+            return response
+        except httpx.HTTPError as error:
+            outcome = type(error).__name__
+            raise
+        finally:
+            print(
+                f"SerpApi call: kind={describe_serpapi_call(params)} outcome={outcome} "
+                f"wait_ms={(started_at - queued_at) * 1000:.0f} "
+                f"duration_ms={(time.perf_counter() - started_at) * 1000:.0f}",
+                flush=True,
+            )
 
 
 async def fetch_serpapi_json(
     params: Dict[str, Any],
     *,
     force_fresh: bool = True,
+    slots: asyncio.Semaphore | None = None,
 ) -> Dict[str, Any]:
     request_params = {
         **params,
@@ -234,10 +327,12 @@ async def fetch_serpapi_json(
 
     for attempt in range(attempts):
         try:
-            async with serpapi_request_semaphore:
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.get(SERPAPI_SEARCH_URL, params=request_params)
-                    response.raise_for_status()
+            response = await send_serpapi_request(
+                request_params,
+                timeout,
+                slots or serpapi_search_slots,
+            )
+            response.raise_for_status()
             break
         except httpx.ReadTimeout as error:
             if attempt + 1 < attempts:
@@ -299,7 +394,11 @@ async def fetch_booking_request(
         "gl": "us",
     }
 
-    payload = await fetch_serpapi_json(params, force_fresh=False)
+    payload = await fetch_serpapi_json(
+        params,
+        force_fresh=False,
+        slots=serpapi_booking_slots,
+    )
     booking_request = find_booking_request(payload.get("booking_options"))
     if not booking_request:
         return None
@@ -369,6 +468,15 @@ def iso_duration_to_minutes(d: str) -> int:
     return hours * 60 + mins
 
 
+def earliest_searchable_date() -> date:
+    """Return the oldest date that is still today somewhere.
+
+    The user's time zone is unknown, so using the server's own date could reject
+    a search for the user's today.
+    """
+    return datetime.now(LATEST_TIME_ZONE).date()
+
+
 def parse_query(q: FlightSearchQuery):
     for origin in q.origins:
         for destination in q.destinations:
@@ -389,7 +497,6 @@ def parse_query(q: FlightSearchQuery):
 def parse_serpapi_results(
     serpapi_payload: Dict[str, Any],
     route: FlightRoute,
-    booking_requests: Dict[str, BookingRequest | None],
 ) -> FlightSearchResult | None:
     itineraries = (serpapi_payload.get("best_flights") or []) + (serpapi_payload.get("other_flights") or [])
     flights: List[Flight] = []
@@ -418,8 +525,6 @@ def parse_serpapi_results(
             continue
 
         booking_token = itinerary.get("booking_token")
-        booking_request = booking_requests.get(booking_token) if isinstance(booking_token, str) else None
-        booking_url = booking_request.url if booking_request and booking_request.method == "GET" else None
 
         first_segment = segments_raw[0]
         airline = first_segment.get("airline")
@@ -444,8 +549,7 @@ def parse_serpapi_results(
                 segments=segments,
                 return_segments=return_segments,
                 duration_minutes=duration_minutes,
-                booking_url=booking_url,
-                booking_request=booking_request,
+                booking_token=booking_token if isinstance(booking_token, str) and booking_token else None,
             )
         )
 
@@ -559,29 +663,7 @@ async def fetch_single_route(
             )
             search_payload = {"best_flights": combined_itineraries[:SERPAPI_FLIGHT_LIMIT]}
 
-        itineraries = (search_payload.get("best_flights") or []) + (search_payload.get("other_flights") or [])
-        booking_tokens = [
-            itinerary.get("booking_token")
-            for itinerary in itineraries[:SERPAPI_FLIGHT_LIMIT]
-            if isinstance(itinerary.get("booking_token"), str)
-        ]
-        booking_requests_list = await asyncio.gather(
-            *(
-                fetch_booking_request(token)
-                for token in booking_tokens
-            ),
-            return_exceptions=True,
-        )
-
-        booking_requests: Dict[str, BookingRequest | None] = {}
-        for token, request in zip(booking_tokens, booking_requests_list):
-            if isinstance(request, Exception):
-                print(f"SerpApi booking options failed for {origin}->{dest}; token=[redacted]; error={request}")
-                booking_requests[token] = None
-            else:
-                booking_requests[token] = request
-
-        flights = parse_serpapi_results(search_payload, route, booking_requests)
+        flights = parse_serpapi_results(search_payload, route)
         if not flights:
             return RouteOutcome(failures=failures)
 
@@ -624,6 +706,12 @@ async def search_flights(query: FlightSearchQuery, response: Response):
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Flight search is currently unavailable.",
         )
+    earliest_date = earliest_searchable_date()
+    departure_dates = [day for day in query.departure_dates if day >= earliest_date]
+    if not departure_dates:
+        raise HTTPException(status_code=422, detail="All departure dates are in the past.")
+    query = query.model_copy(update={"departure_dates": departure_dates})
+
     try:
         tasks = []
         outcomes: List[RouteOutcome] = []

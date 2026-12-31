@@ -60,7 +60,7 @@ def serpapi(monkeypatch):
     monkeypatch.setattr(backend_main, "SERPAPI_RETRY_BACKOFF_SECONDS", 0)
     monkeypatch.setattr(backend_main, "flight_cache", FlightCache())
     # Each test client has its own event loop, and a semaphore belongs to one loop.
-    monkeypatch.setattr(backend_main, "serpapi_request_semaphore", asyncio.Semaphore(4))
+    monkeypatch.setattr(backend_main, "serpapi_search_slots", asyncio.Semaphore(4))
     answers["requests"] = requests
     return answers
 

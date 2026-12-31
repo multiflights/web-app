@@ -2,7 +2,6 @@ import { useState, type ReactNode } from 'react';
 import type { Flight, FlightSearchResult, FlightSegment } from '../types/flight-search-result';
 import { ChevronDown, Plane } from 'lucide-react';
 import { MutedMetadata, PrimaryActionButton, ResultCard } from './base/surface';
-import { buttonVariants } from './base/button';
 import { cn } from '@/lib/utils';
 import { config } from '../config';
 import { useCurrency } from '../hooks/useCurrency';
@@ -47,8 +46,7 @@ function AirlineMark({ airline, airlineLogoUrl }: { airline: string; airlineLogo
 }
 
 function SelectAction({ flight, className }: { flight: Flight; className?: string }) {
-  console.log('Flight booking details:', { flight });
-  if (!flight.booking_url && !flight.booking_request) {
+  if (!flight.booking_token) {
     return (
       <PrimaryActionButton
         className={cn('rounded-md px-5 py-2', className)}
@@ -59,40 +57,20 @@ function SelectAction({ flight, className }: { flight: Flight; className?: strin
     );
   }
 
-  if (flight.booking_request?.method === 'POST') {
-    return (
-      <form
-        action={`${config.apiUrl}/booking/redirect`}
-        method="post"
-        target="_blank"
-        className={cn('inline-flex', className)}
-      >
-        <input type="hidden" name="method" value={flight.booking_request.method} />
-        <input type="hidden" name="url" value={flight.booking_request.url} />
-        <input type="hidden" name="post_data" value={flight.booking_request.post_data ?? ''} />
-        <PrimaryActionButton className="w-full rounded-md px-5 py-2" type="submit">
-          Select
-        </PrimaryActionButton>
-      </form>
-    );
-  }
-
+  // A plain form opens the new tab straight from the click, so popup blockers
+  // allow it, and the backend page shows progress while it finds the link.
   return (
-    <a
-      href={flight.booking_url ?? flight.booking_request?.url}
+    <form
+      action={`${config.apiUrl}/booking/redirect`}
+      method="post"
       target="_blank"
-      rel="noreferrer"
-      className={cn(
-        buttonVariants({
-          className:
-            'rounded-[14px] rounded-md bg-linear-to-br from-brand to-brand-bright px-5 py-2 font-black text-white shadow-[var(--shadow-action)] transition-all active:scale-[0.98]',
-        }),
-        'inline-flex',
-        className
-      )}
+      className={cn('inline-flex', className)}
     >
-      Select
-    </a>
+      <input type="hidden" name="booking_token" value={flight.booking_token} />
+      <PrimaryActionButton className="w-full rounded-md px-5 py-2" type="submit">
+        Select
+      </PrimaryActionButton>
+    </form>
   );
 }
 
